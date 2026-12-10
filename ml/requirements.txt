@@ -2,3 +2,5 @@ numpy>=1.24,<3
 pandas>=2.0,<3
 scikit-learn>=1.3,<2
 PyMySQL>=1.1,<2
+
+to run ml forecasting - python ml/train_forecasting.py --horizon 7
