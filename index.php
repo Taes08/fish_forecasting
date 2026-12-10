@@ -474,10 +474,13 @@ require_once __DIR__ . '/includes/public_analytics.php';
                 <?php endforeach; ?>
               </select>
             </label>
-            <label class="text-sm font-semibold text-ocean">Forecast horizon
-              <select id="forecastDays" class="block w-full mt-2 rounded-xl border border-slate-200 bg-white p-3 font-normal">
-                <option value="7">Next 7 days</option><option value="14">Next 14 days</option><option value="30">Next 30 days</option>
-              </select>
+            <label class="text-sm font-semibold text-ocean">Forecast through date
+              <input id="forecastEndDate" type="date"
+                     class="block w-full mt-2 rounded-xl border border-slate-200 bg-white p-3 font-normal"
+                     aria-describedby="forecastDateHelp">
+              <span id="forecastDateHelp" class="block mt-2 text-xs font-normal text-slate-500">
+                Choose the final date to view the daily price projection (up to 365 days).
+              </span>
             </label>
           </div>
           <div id="forecastStatus" role="status" class="text-sm text-slate-600 mb-4"></div>
@@ -898,34 +901,47 @@ const fishcastAnalytics = <?= json_encode([
     });
 
     // Forecast baseline: calculated only from existing daily averages, never invented values.
+    // The date picker controls the final forecast date (maximum 365 days ahead).
     const fFish = document.getElementById('forecastFish');
     const fMarket = document.getElementById('forecastMarket');
-    const fDays = document.getElementById('forecastDays');
+    const fEndDate = document.getElementById('forecastEndDate');
     let forecastChart = null;
+    const MAX_FORECAST_DAYS = 365;
     const money = value => '₱' + value.toLocaleString('en-PH', {minimumFractionDigits:2, maximumFractionDigits:2});
     const dateUTC = value => Date.parse(String(value).slice(0,10) + 'T00:00:00Z');
     const dayString = ms => new Date(ms).toISOString().slice(0,10);
+
     function updateForecast() {
-        if (!fFish || !fMarket || !fDays) return;
+        if (!fFish || !fMarket || !fEndDate) return;
         const rows = fishcastAnalytics.trend
             .filter(r => String(r.fish_id) === fFish.value && String(r.market_id) === fMarket.value)
             .map(r => ({date: String(r.observed_on).slice(0,10), price: Number(r.avg_price)}))
             .filter(r => Number.isFinite(dateUTC(r.date)) && Number.isFinite(r.price) && r.price > 0)
             .sort((a,b) => a.date.localeCompare(b.date));
+
         const daily = new Map();
-        rows.forEach(r => { const d = daily.get(r.date) || {sum:0,n:0}; d.sum += r.price; d.n++; daily.set(r.date,d); });
-        const points = [...daily.entries()].map(([date,v]) => ({date,price:v.sum/v.n})).sort((a,b)=>a.date.localeCompare(b.date));
+        rows.forEach(r => {
+            const d = daily.get(r.date) || {sum:0,n:0};
+            d.sum += r.price; d.n++; daily.set(r.date,d);
+        });
+        const points = [...daily.entries()]
+            .map(([date,v]) => ({date,price:v.sum/v.n}))
+            .sort((a,b) => a.date.localeCompare(b.date));
+
         const status = document.getElementById('forecastStatus');
         const last = document.getElementById('forecastLast');
         const next = document.getElementById('forecastNext');
         const change = document.getElementById('forecastChange');
-        const horizon = Number(fDays.value);
         if (forecastChart) { forecastChart.destroy(); forecastChart = null; }
         last.textContent = next.textContent = change.textContent = '—';
+
         if (points.length < 3) {
+            fEndDate.disabled = true; fEndDate.value = '';
+            fEndDate.removeAttribute('min'); fEndDate.removeAttribute('max');
             status.textContent = `Insufficient historical data (${points.length} distinct days). At least 3 observation dates are required for this baseline.`;
             return;
         }
+
         const dayMs = 86400000;
         const start = dateUTC(points[0].date);
         const x = points.map(p => (dateUTC(p.date)-start)/dayMs);
@@ -934,19 +950,45 @@ const fishcastAnalytics = <?= json_encode([
         const meanX = x.reduce((a,b)=>a+b,0)/n;
         const meanY = y.reduce((a,b)=>a+b,0)/n;
         const denominator = x.reduce((sum,v)=>sum+(v-meanX)**2,0);
-        if (!denominator) { status.textContent = 'Cannot calculate a trend for these observations.'; return; }
+        if (!denominator) {
+            fEndDate.disabled = true;
+            status.textContent = 'Cannot calculate a trend for these observations.';
+            return;
+        }
+
         const slope = x.reduce((sum,v,i)=>sum+(v-meanX)*(y[i]-meanY),0)/denominator;
         const intercept = meanY-slope*meanX;
         const lastX = x[n-1];
         const lastDate = dateUTC(points[n-1].date);
-        const future = Array.from({length:horizon},(_,i)=>({date:dayString(lastDate+(i+1)*dayMs),price:Math.max(0,intercept+slope*(lastX+i+1))}));
+        const minDate = dayString(lastDate + dayMs);
+        const maxDate = dayString(lastDate + MAX_FORECAST_DAYS * dayMs);
+
+        fEndDate.disabled = false;
+        fEndDate.min = minDate;
+        fEndDate.max = maxDate;
+        // Default to seven days after the latest observation; preserve valid user selections.
+        if (!fEndDate.value || fEndDate.value < minDate || fEndDate.value > maxDate) {
+            fEndDate.value = dayString(lastDate + 7 * dayMs);
+        }
+
+        const horizon = Math.round((dateUTC(fEndDate.value)-lastDate)/dayMs);
+        if (!Number.isFinite(horizon) || horizon < 1 || horizon > MAX_FORECAST_DAYS) {
+            status.textContent = `Select a date from ${minDate} through ${maxDate}.`;
+            return;
+        }
+
+        const future = Array.from({length:horizon},(_,i)=>({
+            date:dayString(lastDate+(i+1)*dayMs),
+            price:Math.max(0,intercept+slope*(lastX+i+1))
+        }));
         const projection = future[future.length-1].price;
         const latest = y[n-1];
         const delta = latest ? ((projection-latest)/latest)*100 : null;
         last.textContent = money(latest);
         next.textContent = money(projection);
         change.textContent = delta === null ? '—' : `${delta>=0?'+':''}${delta.toFixed(1)}%`;
-        status.textContent = `${n} observed days; last observation ${points[n-1].date}. Projection starts after the last observation (not necessarily today).`;
+        status.textContent = `${n} observed days; last observation ${points[n-1].date}. Showing ${horizon} daily forecast day(s) through ${fEndDate.value}.`;
+
         const labels = [...points.map(p=>p.date),...future.map(p=>p.date)];
         const history = [...y,...future.map(()=>null)];
         const projectionSeries = [...Array(n-1).fill(null),latest,...future.map(p=>p.price)];
@@ -956,10 +998,11 @@ const fishcastAnalytics = <?= json_encode([
                 {label:'Observed daily average (₱/kg)',data:history,borderColor:'#087E8B',backgroundColor:'rgba(8,126,139,.08)',tension:.25,pointRadius:3},
                 {label:'Linear-trend projection (₱/kg)',data:projectionSeries,borderColor:'#F59E0B',borderDash:[7,5],pointRadius:2,tension:0}
             ]},
-            options:{...base,interaction:{mode:'index',intersect:false},plugins:{legend:{position:'bottom'},tooltip:{callbacks:{label:ctx=>ctx.parsed.y===null?'':`${ctx.dataset.label}: ${money(ctx.parsed.y)}`}}},scales:{x:{ticks:{maxTicksLimit:9}},y:{beginAtZero:false,ticks:{callback:v=>'₱'+v}}}}
+            options:{...base,interaction:{mode:'index',intersect:false},plugins:{legend:{position:'bottom'},tooltip:{callbacks:{label:ctx=>ctx.parsed.y===null?'':`${ctx.dataset.label}: ${money(ctx.parsed.y)}`}}},scales:{x:{ticks:{maxTicksLimit:12}},y:{beginAtZero:false,ticks:{callback:v=>'₱'+v}}}}
         });
     }
-    [fFish,fMarket,fDays].forEach(el=>el?.addEventListener('change',updateForecast));
+
+    [fFish,fMarket,fEndDate].forEach(el=>el?.addEventListener('change',updateForecast));
     updateForecast();
 })();
 </script>
